@@ -8,6 +8,7 @@ Automatically fetch the latest GitHub release and deploy it to a local folder. D
 
 - **Automated updates** from any public GitHub repository's releases page
 - **Backup and rollback**: ZIP backup of the current installation before each update, with automatic rollback if deployment or service restart fails
+- **Health check**: after a service restart, watches the service and the program for 30 seconds (optionally a health URL too) and rolls back a release that starts and then crashes
 - **Pushover notifications**: optional alerts on success, failure, or rollback, with configurable priority, sound, and TTL per notification type
 - **Service management**: stops and restarts a Windows service around the update, with guaranteed restart even on failure
 - **Flexible matching**: wildcard (`-like`) or regex (`-match`) patterns for release asset filenames
@@ -39,6 +40,8 @@ Automatically fetch the latest GitHub release and deploy it to a local folder. D
 | `-PreRelease` | Download pre-release versions. | No |
 | `-ReleaseTagPattern` | Pin to one release channel by matching the release tag. See [Pinning to a release channel](#pinning-to-a-release-channel) for details. | No |
 | `-RestartService` | Windows service to stop before and start after deployment. | No |
+| `-HealthCheckSeconds` | How long to watch the service after an update (0-600). `0` turns the check off. Only used with `RestartService`. See [Health check](#health-check). Default: 30. | No |
+| `-HealthUrl` | URL that must answer with a 2xx status within the health check window, for example `http://127.0.0.1:8082/health`. | No |
 | `-PushoverUserKey` | Pushover user/group key. Overrides config file. | No |
 | `-PushoverApiToken` | Pushover application API token. Overrides config file. | No |
 | `-PushoverDevice` | Target a specific Pushover device. Overrides config file. | No |
@@ -220,10 +223,32 @@ Pushover credentials, MaxBackups, and MaxLogs can be set once in `Config\config.
 10. Creates a ZIP backup of the current installation (after service stop so locked files can be read).
 11. Copies validated files to the target directory.
 12. Restarts the service. Service downtime ends here.
-13. Writes the version file.
-14. Sends a Pushover success notification with a link to the release notes.
+13. Health checks the service (see [Health check](#health-check)).
+14. Writes the version file.
+15. Sends a Pushover success notification with a link to the release notes.
 
-If deployment or service restart fails, the script automatically rolls back from the backup ZIP and sends a rollback notification.
+If deployment, the service restart or the health check fails, the script automatically rolls back from the backup ZIP and sends one rollback notification (not a failure notification as well). The version file is left alone, so the next run tries the same release again.
+
+---
+
+## Health check
+
+A service can start successfully while the program inside it exits seconds later. A wrapper such as FireDaemon or NSSM then stays `Running` and nothing looks wrong, except that nobody can reach the program. The health check catches that.
+
+After the service starts, the script watches it for `-HealthCheckSeconds` (default 30), checking every 5 seconds:
+
+- **The service** must still be `Running`.
+- **The program** must be running from the install folder (`RootPath\Name`). A wrapper can take several seconds to launch it, so a program that has not appeared yet only fails at the end of the window; one that appeared and then disappeared fails straight away. This test is only used when a process was running from that folder before the update, so a service that runs its program from somewhere else (an interpreter, a host process) is judged by the service alone. The log says which applies.
+- **The health URL**, when `-HealthUrl` is given, must answer with a 2xx status at least once in the window.
+
+When a check fails, the script stops the service, restores the backup, starts the service again, runs the same health check on the restored version, and sends a Rollback notification that names the reason, for example *"the program exited: nothing is running from C:\GitHub\App after 15s"*. The run ends with exit code 1, so Task Scheduler also shows it as failed.
+
+```powershell
+# Watch for 60 seconds and require the web UI to answer
+.\Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -Repo 'gtsteffaniak/filebrowser' -FilenamePattern 'filebrowser.zip' -RootPath 'C:\GitHub' -RestartService 'FileBrowserQuantum' -HealthCheckSeconds 60 -HealthUrl 'http://127.0.0.1:8082/health'
+```
+
+The check adds `HealthCheckSeconds` to every run that installs an update. Runs that find nothing new are not affected. Set `-HealthCheckSeconds 0` to skip it.
 
 The `finally` block guarantees the service is restarted even if the script encounters an unhandled error, and all temp files are cleaned up.
 

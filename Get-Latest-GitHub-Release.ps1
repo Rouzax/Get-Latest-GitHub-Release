@@ -47,6 +47,21 @@
     change of channel. That first run installs the selected release whatever its date.
 .PARAMETER RestartService
     If specified will stop Service and dependents before copy action, will start all services afterwards.
+    After the start the update is health checked (see HealthCheckSeconds) and rolled back
+    from the backup when it fails.
+.PARAMETER HealthCheckSeconds
+    How long to watch the service after an update before calling it a success. Default 30;
+    0 turns the check off. Every 5 seconds the service must still be Running, and when a
+    process was running from the install folder before the update, one must be running from
+    it again. That catches a program that starts and then exits while a wrapper service
+    (FireDaemon, NSSM) stays Running. When the check fails the previous installation is
+    restored from the backup, the service is started again, a Rollback notification is sent
+    and the version file is not updated, so the next run tries the release again. Only used
+    with RestartService.
+.PARAMETER HealthUrl
+    Optional URL that must answer with a 2xx status at least once within HealthCheckSeconds,
+    for example http://127.0.0.1:8082/health. Without it only the service and the process are
+    checked.
 .PARAMETER UseRegex
     When specified, treats filenamePattern, and ReleaseTagPattern when given, as regular
     expressions instead of wildcard patterns. It applies to both; there is no way to use a
@@ -70,11 +85,17 @@
   .\Backups\<name>\*.zip  - ZIP backups of previous installations
   .\Logs\<name>\*.log     - Per-run log files with timestamps
 .NOTES
-  Version:        3.4.1
+  Version:        3.5.0
   Author:         Rouzax
   Creation Date:  2020-12-14
-  Last Modified:  2026-08-22
-  Purpose/Change: Treat the first run of -ReleaseTagPattern against a pre-3.3 version file,
+  Last Modified:  2026-11-27
+  Purpose/Change: Health check after a service restart (-HealthCheckSeconds, -HealthUrl):
+                  a release whose program exits right after starting is rolled back instead
+                  of reported as a success. Seen with a FileBrowser Quantum build that
+                  crashed on startup while its FireDaemon service stayed Running. A rollback
+                  now sends only the Rollback notification, not a Failed one as well.
+
+                  3.4.1: Treat the first run of -ReleaseTagPattern against a pre-3.3 version file,
                   which records no tag, as a channel switch. Adding the parameter to an
                   existing task otherwise fell back to the date comparison, which cannot see
                   a change of channel and can contradict it outright, so the feature silently
@@ -124,6 +145,9 @@
   # Unpacked asset: this project publishes a bare filebrowser.exe rather than a zip
   Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -repo 'gtsteffaniak/filebrowser' -filenamePattern 'filebrowser.exe' -RootPath 'C:\GitHub' -RestartService 'FileBrowserQuantum'
 
+  # Health check: watch the service for 60 seconds and require the web UI to answer
+  Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -repo 'gtsteffaniak/filebrowser' -filenamePattern 'filebrowser.zip' -RootPath 'C:\GitHub' -RestartService 'FileBrowserQuantum' -HealthCheckSeconds 60 -HealthUrl 'http://127.0.0.1:8082/health'
+
   # Task Scheduler usage (pwsh.exe -File does not process single quotes;
   # they become literal characters in parameter values, so omit them):
   #   Program: pwsh.exe
@@ -149,6 +173,12 @@ param(
     [string] $ReleaseTagPattern,
     [Parameter(Mandatory = $false)]
     [string] $RestartService,
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(0, 600)]
+    [int] $HealthCheckSeconds = 30,
+    [Parameter(Mandatory = $false)]
+    [ValidatePattern('^https?://')]
+    [string] $HealthUrl,
     [Parameter(Mandatory = $false)]
     [string] $PushoverUserKey,
     [Parameter(Mandatory = $false)]
@@ -404,6 +434,170 @@ function Restore-FromBackup {
     }
 }
 
+function Get-InstallProcessCount {
+    <#
+        Number of running processes whose executable lives under Path. A wrapper
+        service (FireDaemon, NSSM) runs from its own folder and stays Running when
+        the program it launched exits, so the program is found by where it runs
+        from rather than through the service. Processes whose path cannot be read
+        (another account's, without elevation) are not counted.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+    $prefix = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') + '\'
+    @(Get-CimInstance -ClassName Win32_Process -Property ExecutablePath -ErrorAction SilentlyContinue | Where-Object {
+            $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+        }).Count
+}
+
+function Test-UpdateHealth {
+    <#
+        Watches a freshly started service for Seconds. Every IntervalSeconds the
+        service must be Running. With ExpectProcess, a process must appear from
+        InstallPath within the window and must not disappear once it has: a wrapper
+        service can take several seconds to launch its program (FireDaemon took 13s
+        once, right after a restore), so "not started yet" is only a failure when
+        the window ends, while "started and gone" fails at once. With HealthUrl,
+        the URL must answer 2xx at least once within the window. Returns Healthy,
+        Reason (why not) and Elapsed seconds.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string]$ServiceName,
+        [Parameter(Mandatory)]
+        [string]$InstallPath,
+        [Parameter(Mandatory)]
+        [ValidateRange(1, 600)]
+        [int]$Seconds,
+        [string]$HealthUrl,
+        [switch]$ExpectProcess,
+        [ValidateRange(1, 60)]
+        [int]$IntervalSeconds = 5
+    )
+
+    $elapsed = 0
+    $processSeen = $false
+    $urlOk = -not $HealthUrl
+    $lastUrlError = 'no answer'
+    while ($elapsed -lt $Seconds) {
+        $step = [math]::Min($IntervalSeconds, $Seconds - $elapsed)
+        Start-Sleep -Seconds $step
+        $elapsed += $step
+
+        $status = [string](Get-Service -Name $ServiceName -ErrorAction Stop).Status
+        if ($status -ne 'Running') {
+            return [pscustomobject]@{ Healthy = $false; Reason = "service $ServiceName is $status after ${elapsed}s"; Elapsed = $elapsed }
+        }
+        if ($ExpectProcess) {
+            if ((Get-InstallProcessCount -Path $InstallPath) -gt 0) {
+                $processSeen = $true
+            } elseif ($processSeen) {
+                return [pscustomobject]@{ Healthy = $false; Reason = "the program exited: nothing is running from $InstallPath after ${elapsed}s, although $ServiceName is Running"; Elapsed = $elapsed }
+            }
+        }
+        if (-not $urlOk) {
+            try {
+                $response = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+                if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) {
+                    $urlOk = $true
+                } else {
+                    $lastUrlError = "HTTP $($response.StatusCode)"
+                }
+            } catch {
+                $lastUrlError = $_.Exception.Message
+            }
+        }
+    }
+
+    if ($ExpectProcess -and -not $processSeen) {
+        return [pscustomobject]@{ Healthy = $false; Reason = "the program did not start: nothing ran from $InstallPath within ${Seconds}s, although $ServiceName is Running"; Elapsed = $elapsed }
+    }
+    if (-not $urlOk) {
+        return [pscustomobject]@{ Healthy = $false; Reason = "$HealthUrl did not answer with a 2xx status within ${Seconds}s ($lastUrlError)"; Elapsed = $elapsed }
+    }
+    return [pscustomobject]@{ Healthy = $true; Reason = $null; Elapsed = $elapsed }
+}
+
+function Invoke-UpdateRollback {
+    <#
+        Puts the previous installation back after an update that failed once
+        deployed: stops the service, restores the backup, starts the service and,
+        when a health check is configured, checks the restored version too. Sends
+        the Rollback notification. The release details in the message ($Name,
+        $repo, $releaseTag, $localTag, $selectedAsset, $releaseUrl) are read from
+        the main script scope. Returns Performed (a backup existed) and Started
+        (the service runs again).
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string]$Reason,
+        [AllowEmptyString()]
+        [string]$BackupZip,
+        [Parameter(Mandatory)]
+        [string]$TargetPath,
+        [string]$ServiceName,
+        [int]$CheckSeconds = 0,
+        [string]$CheckUrl,
+        [switch]$ExpectProcess
+    )
+
+    if (-not $BackupZip) {
+        Write-Log "No backup of the previous installation exists, cannot roll back" -Level Error
+        return [pscustomobject]@{ Performed = $false; Started = $false }
+    }
+
+    if ($ServiceName) {
+        try {
+            Stop-Service -Name $ServiceName -Force -ErrorAction Stop
+        } catch {
+            Write-Log "Could not stop $ServiceName before the rollback: $($_.Exception.Message)" -Level Warning
+        }
+    }
+
+    $restored = Restore-FromBackup -BackupZip $BackupZip -TargetPath $TargetPath
+
+    $started = $false
+    $restoredState = if ($restored) { 'files restored' } else { 'restore FAILED' }
+    if ($ServiceName) {
+        try {
+            Start-GitService -StartService $ServiceName
+            $started = $true
+            Write-Log "Service started after rollback"
+        } catch {
+            Write-Log "Service also failed to start after rollback: $($_.Exception.Message)" -Level Error
+            $restoredState = "$restoredState, service did NOT start"
+        }
+        if ($started -and $CheckSeconds -gt 0) {
+            $after = Test-UpdateHealth -ServiceName $ServiceName -InstallPath $TargetPath -Seconds $CheckSeconds -HealthUrl $CheckUrl -ExpectProcess:$ExpectProcess
+            if ($after.Healthy) {
+                Write-Log "Restored version passed the health check"
+                $restoredState = "$restoredState, healthy"
+            } else {
+                Write-Log "Restored version is not healthy either: $($after.Reason)" -Level Error
+                $restoredState = "$restoredState, NOT healthy: $($after.Reason)"
+            }
+        }
+    }
+
+    Send-PushoverNotification -Type 'Rollback' `
+        -Title "$Name rolled back" `
+        -Message (
+            "<b>$Name</b> ($repo) was rolled back." +
+            "<br><b>Reason:</b> $Reason" +
+            "<br><b>Attempted:</b> $(if ($releaseTag) { $releaseTag } else { 'new release' })" +
+            "<br><b>Restored:</b> $(if ($localTag) { $localTag } else { 'previous version' }) ($restoredState)" +
+            $(if ($ServiceName) { "<br><b>Service:</b> $ServiceName" } else { '' }) +
+            "<br><b>Asset:</b> $($selectedAsset.name)" +
+            "<br><b>Backup:</b> $BackupZip" +
+            "<br>The version file was not updated, so the next run tries again."
+        ) `
+        -Url $releaseUrl -UrlTitle 'Release Notes'
+
+    return [pscustomobject]@{ Performed = $true; Started = $started }
+}
+
 #endregion
 
 #region -- Main ---------------------------------------------------------------
@@ -426,7 +620,7 @@ Write-Log "=== Get-Latest-GitHub-Release started ==="
 Write-Log "PowerShell: $($PSVersionTable.PSVersion)"
 Write-Log "OS: $(if ($PSVersionTable.OS) { $PSVersionTable.OS } else { [System.Environment]::OSVersion.VersionString })"
 Write-Log "Script: $PSCommandPath"
-Write-Log "Parameters: Name=$Name, Repo=$repo, Pattern=$filenamePattern, UseRegex=$UseRegex, RootPath=$RootPath, PreRelease=$preRelease, ReleaseTagPattern=$ReleaseTagPattern, RestartService=$RestartService"
+Write-Log "Parameters: Name=$Name, Repo=$repo, Pattern=$filenamePattern, UseRegex=$UseRegex, RootPath=$RootPath, PreRelease=$preRelease, ReleaseTagPattern=$ReleaseTagPattern, RestartService=$RestartService, HealthCheckSeconds=$HealthCheckSeconds, HealthUrl=$HealthUrl"
 
 $Script:Config = Get-ScriptConfig
 
@@ -455,6 +649,8 @@ $releaseTag = $null
 $isPreRelease = $false
 $localTag = $null
 $channelTags = $null
+$rolledBack = $false
+$expectProcess = $false
 
 try {
     # Validate service exists before doing any work
@@ -726,6 +922,18 @@ try {
 
     # Stop service before backup so locked files (e.g. database files) can be read
     if ($RestartService) {
+        # Whether the service runs a program from the install folder decides what the
+        # health check can test: a program that runs from there now must do so again
+        # after the update. One that runs elsewhere (an interpreter, a host process)
+        # is checked through the service alone.
+        if ($HealthCheckSeconds -gt 0) {
+            $expectProcess = (Get-InstallProcessCount -Path $pathExtract) -gt 0
+            if ($expectProcess) {
+                Write-Log "Health check will require a process running from $pathExtract"
+            } else {
+                Write-Log "No process runs from $pathExtract now; the health check will watch the service only" -Level Warning
+            }
+        }
         Write-Log "Stopping $RestartService and dependents"
         Stop-Service -Name $RestartService -Force
         $serviceStopped = $true
@@ -748,36 +956,43 @@ try {
         throw
     }
 
-    # Restart service immediately after files are in place
+    # Restart service immediately after files are in place, then check it stays up
     if ($serviceStopped) {
+        $rollbackArgs = @{
+            BackupZip     = $backupZip
+            TargetPath    = $pathExtract
+            ServiceName   = $RestartService
+            CheckSeconds  = $HealthCheckSeconds
+            CheckUrl      = $HealthUrl
+            ExpectProcess = $expectProcess
+        }
         try {
             Start-GitService -StartService $RestartService
             $serviceStopped = $false
         } catch {
-            # Service failed to start with new version: roll back
-            if ($backupZip) {
-                Write-Log "Service failed to start after update, rolling back" -Level Error
-                $null = Restore-FromBackup -BackupZip $backupZip -TargetPath $pathExtract
-                try {
-                    Start-GitService -StartService $RestartService
-                    $serviceStopped = $false
-                    Write-Log "Service started successfully after rollback"
-                } catch {
-                    Write-Log "Service also failed to start after rollback: $($_.Exception.Message)" -Level Error
-                }
-                Send-PushoverNotification -Type 'Rollback' `
-                    -Title "$Name rolled back" `
-                    -Message (
-                        "<b>$Name</b> ($repo) failed to start after update." +
-                        "<br><b>Attempted:</b> $(if ($releaseTag) { $releaseTag } else { 'new release' })" +
-                        "<br><b>Restored:</b> $(if ($localTag) { $localTag } else { 'previous version' })" +
-                        "<br><b>Service:</b> $RestartService" +
-                        "<br><b>Asset:</b> $($selectedAsset.name)" +
-                        "<br><b>Backup:</b> $backupZip"
-                    ) `
-                    -Url $releaseUrl -UrlTitle 'Release Notes'
-            }
+            $startError = $_.Exception.Message
+            Write-Log "Service failed to start after update, rolling back: $startError" -Level Error
+            $rollback = Invoke-UpdateRollback -Reason "service failed to start: $startError" @rollbackArgs
+            $rolledBack = $rollback.Performed
+            if ($rollback.Started) { $serviceStopped = $false }
             throw
+        }
+
+        if ($HealthCheckSeconds -gt 0) {
+            $what = "$RestartService for ${HealthCheckSeconds}s"
+            if ($HealthUrl) { $what = "$what, expecting $HealthUrl to answer" }
+            Write-Log "Health check: watching $what"
+            $health = Test-UpdateHealth -ServiceName $RestartService -InstallPath $pathExtract -Seconds $HealthCheckSeconds -HealthUrl $HealthUrl -ExpectProcess:$expectProcess
+            if (-not $health.Healthy) {
+                Write-Log "Health check failed: $($health.Reason)" -Level Error
+                $rollback = Invoke-UpdateRollback -Reason "health check failed: $($health.Reason)" @rollbackArgs
+                $rolledBack = $rollback.Performed
+                # Leave the final restart attempt in the finally block to a service the
+                # rollback could not start again.
+                if ($rollback.Performed -and -not $rollback.Started) { $serviceStopped = $true }
+                throw "Health check failed after update: $($health.Reason)"
+            }
+            Write-Log "Health check passed after $($health.Elapsed)s"
         }
     }
 
@@ -837,7 +1052,7 @@ try {
     }
 
     # Send failure notification (not for rollbacks, those are sent inline)
-    if ($exitCode -ne 0 -and $errorMessage) {
+    if ($exitCode -ne 0 -and $errorMessage -and -not $rolledBack) {
         $failTargetLine = if ($releaseTag) { "<br><b>Target:</b> $releaseTag" } else { "" }
         $failLogLine = if ($Script:LogFile) { "<br><b>Log:</b> $($Script:LogFile)" } else { "" }
 
