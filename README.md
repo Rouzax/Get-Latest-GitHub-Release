@@ -142,15 +142,20 @@ the track you picked. `-FilenamePattern` still selects the asset inside that rel
 .\Get-Latest-GitHub-Release.ps1 -Name 'SubtitleEditBeta' -Repo 'SubtitleEdit/subtitleedit' -FilenamePattern 'SubtitleEdit-Windows-x64.zip' -RootPath 'C:\GitHub' -PreRelease -ReleaseTagPattern 'v5.2.0-beta*'
 
 # Follow the v2 beta line of a repository that maintains v1 and v2 in parallel
-.\Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -Repo 'gtsteffaniak/filebrowser' -FilenamePattern 'filebrowser.exe' -RootPath 'C:\GitHub' -PreRelease -ReleaseTagPattern 'v2.*-beta'
+.\Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -Repo 'gtsteffaniak/filebrowser' -FilenamePattern '*windows*amd64*.zip' -RootPath 'C:\GitHub' -PreRelease -ReleaseTagPattern 'v2.*-beta'
 
 # Regex form. -UseRegex applies to the tag pattern and the filename pattern alike
-.\Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -Repo 'gtsteffaniak/filebrowser' -FilenamePattern 'filebrowser\.exe' -RootPath 'C:\GitHub' -PreRelease -ReleaseTagPattern '^v2\..*-beta$' -UseRegex
+.\Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -Repo 'gtsteffaniak/filebrowser' -FilenamePattern '^windows-.*amd64.*\.zip$' -RootPath 'C:\GitHub' -PreRelease -ReleaseTagPattern '^v2\..*-beta$' -UseRegex
 ```
 
 **What to expect:**
 
 - Wildcards (`-like`) by default, regular expressions when `-UseRegex` is given.
+- Some projects rename their assets between releases (`gtsteffaniak/filebrowser` went from
+  `filebrowser.exe` to `filebrowser.zip` to `windows-filebrowser-amd64.zip`). A pattern on the
+  stable parts, such as `*windows*amd64*.zip`, survives such renames; a renamed asset that no
+  longer matches fails the run with "No asset found matching pattern". A pattern that ends in
+  `.zip` also skips checksum files such as `*.zip.sha256`.
 - Without `-PreRelease`, only stable releases are eligible. A wildcard like `v5.*` matches
   `v5.2.0-beta21` just as readily as `v5.1.0`, so this filter is what keeps a stable pin from
   picking up a beta. Add `-PreRelease` to make prereleases eligible.
@@ -245,7 +250,7 @@ When a check fails, the script stops the service, restores the backup, starts th
 
 ```powershell
 # Watch for 60 seconds and require the web UI to answer
-.\Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -Repo 'gtsteffaniak/filebrowser' -FilenamePattern 'filebrowser.zip' -RootPath 'C:\GitHub' -RestartService 'FileBrowserQuantum' -HealthCheckSeconds 60 -HealthUrl 'http://127.0.0.1:8082/health'
+.\Get-Latest-GitHub-Release.ps1 -Name 'FileBrowserQuantum' -Repo 'gtsteffaniak/filebrowser' -FilenamePattern '*windows*amd64*.zip' -RootPath 'C:\GitHub' -RestartService 'FileBrowserQuantum' -HealthCheckSeconds 60 -HealthUrl 'http://127.0.0.1:8082/health'
 ```
 
 The check adds `HealthCheckSeconds` to every run that installs an update. Runs that find nothing new are not affected. Set `-HealthCheckSeconds 0` to skip it.
